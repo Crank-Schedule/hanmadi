@@ -158,3 +158,4 @@ details.card { display: block; }
 .nrow small { display: block; }
 .btns.three { grid-template-columns: 1fr 1.5fr 1fr; }
 .bub.me small { color: inherit; opacity: .88; }
+.hear { background: var(--soft); border-radius: 12px; padding: 10px 12px; }

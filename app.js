@@ -20,7 +20,7 @@ const ko = (t, cls = '') => `<span lang="ko" class="${cls}">${esc(t)}</span>`;
 const ear = (t, v = 'F1') => `<button class="ear" data-ear="${esc(t)}" data-voice="${v}" aria-label="Listen">🔊</button>`;
 let toastT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.remove('hidden'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 2600); }
-document.addEventListener('click', (e) => { const b = e.target.closest('[data-ear]'); if (b) speak(b.dataset.ear, b.dataset.voice); });
+document.addEventListener('click', (e) => { const b = e.target.closest('[data-ear]'); if (b) { stopRec(); speak(b.dataset.ear, b.dataset.voice); } });
 
 /* ───────── 소리 ───────── */
 // 인물마다 미리 만든 녹음(voice/*.js)을 쓴다. 녹음이 없는 문장(직접 적은 말)만 폰 음성으로 읽고, 높낮이로 사람을 구분한다
@@ -96,17 +96,55 @@ const answerFx = (ok, text) => { hush(); chime(ok); later(text, 'F1', S.sound ? 
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let rec = null;
 const stopRec = () => { if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} } };
-function listen() {
+// 폰의 음성 인식은 잠깐만 쉬어도 끝나 버린다. 천천히 말하는 사람을 위해 끝날 때마다 다시 켜서 이어 듣고,
+// 배우는 사람이 버튼을 누르거나, 할 말을 다 했거나(enough), 말한 뒤 한참 조용할 때만 끝낸다.
+const WAIT = { quiet: 7000, start: 20000, max: 90000 }; // 말한 뒤 조용함 · 첫마디를 기다림 · 전체
+let endRec = null; // 버튼을 눌러 끝내기
+// 돌려주는 값: 이어 붙인 말의 후보들. 다른 동작 때문에 취소되면 null
+function listen({ onText = () => {}, enough = () => false } = {}) {
   return new Promise((res, rej) => {
     stopRec(); hush();
-    const r = rec = new SR();
-    r.lang = 'ko-KR'; r.maxAlternatives = 5;
-    let got = [];
-    const t = setTimeout(() => { try { r.stop(); } catch {} }, 12000);
-    r.onresult = (e) => { got = [...e.results[0]].map((a) => a.transcript); };
-    r.onerror = (e) => { if (!['no-speech', 'aborted'].includes(e.error)) { clearTimeout(t); rej(new Error(e.error)); } };
-    r.onend = () => { clearTimeout(t); if (rec === r) rec = null; res(got); };
-    r.start();
+    const parts = [], t0 = Date.now();
+    let r = null, over = false, ending = false, talking = false, last = t0, bad = 0;
+    // 나눠 말한 조각을 잇는다. 처음부터 다시 말했을 수도 있으므로 뒤쪽 조각만 이은 것도 후보에 넣는다
+    const joined = () => parts.flatMap((_, k) => parts.slice(k).reduce((acc, p) => acc.flatMap((a) => p.map((b, n) => [`${a[0]} ${b}`.trim(), a[1] + n])).sort((a, b) => a[1] - b[1]).slice(0, 12), [['', 0]]).map((x) => x[0]));
+    const finish = (out, err) => {
+      if (over) return; over = true; clearInterval(tick);
+      if (rec === self) { rec = null; endRec = null; }
+      if (r) { r.onend = r.onresult = r.onerror = null; try { r.abort(); } catch {} }
+      if (err) rej(err); else res(out);
+    };
+    const end = () => { if (ending) return; ending = true; try { r.stop(); } catch {} setTimeout(() => finish(joined()), 1500); };
+    const self = rec = { abort: () => finish(null) };
+    endRec = end;
+    const open = () => {
+      if (over) return;
+      const born = Date.now(); let got = false;
+      r = new SR(); r.lang = 'ko-KR'; r.maxAlternatives = 5;
+      r.onspeechstart = () => { talking = true; last = Date.now(); };
+      r.onspeechend = () => { talking = false; last = Date.now(); };
+      r.onresult = (e) => {
+        const p = [...e.results[e.results.length - 1]].map((a) => a.transcript.trim()).filter(Boolean);
+        if (!p.length) return;
+        got = true; talking = false; last = Date.now(); parts.push(p); onText(parts.map((x) => x[0]).join(' '));
+        if (enough(joined())) finish(joined());
+      };
+      r.onerror = (e) => { if (!['no-speech', 'aborted'].includes(e.error)) { if (parts.length) finish(joined()); else finish(null, new Error(e.error)); } };
+      r.onend = () => {
+        if (over) return;
+        talking = false;
+        if (ending) return finish(joined());
+        bad = !got && Date.now() - born < 400 ? bad + 1 : 0; // 켜자마자 꺼지기만 하면 그만둔다
+        if (bad > 5) return finish(joined());
+        setTimeout(open, bad ? 300 : 0);
+      };
+      try { r.start(); } catch { if (++bad > 5) finish(joined()); else setTimeout(open, 300); }
+    };
+    const tick = setInterval(() => {
+      const now = Date.now();
+      if (now - t0 > WAIT.max || (!talking && now - last > (parts.length ? WAIT.quiet : WAIT.start))) end();
+    }, 250);
+    open();
   });
 }
 // 자모 단위로 얼마나 비슷한지 (0~1)
@@ -142,7 +180,7 @@ function item(id) {
   return t && t[l] ? line(s, +i, +l) : null;
 }
 // 한 문장: 같은 질문의 세 답은 어느 것을 말해도 맞다
-function line(s, i, l) { const t = s.turns[i], a = t[l + 1] && l <= 3 ? t[l + 1] : t[2]; return { id: `${s.id}:${i}:${l}`, ko: Y(a[0]), en: a[1], alts: t.slice(2).map((x) => Y(x[0])), ask: t[0] }; }
+function line(s, i, l) { const t = s.turns[i], a = t[l + 1] && l <= 3 ? t[l + 1] : t[2]; return { id: `${s.id}:${i}:${l}`, ko: Y(a[0]), en: a[1], alts: t.slice(2).map((x) => Y(x[0])), ask: t[0], sit: t[0] ? '' : s.intro }; }
 function grade(id, ok) {
   const r = S.srs[id] || { b: 0 };
   if (!S.srs[id]) r.b = ok ? 1 : 0;
@@ -231,7 +269,7 @@ function wrongFor(x) {
   }
   return out;
 }
-const qaAll = () => SCENES.flatMap((s) => s.turns.map((_, i) => qaOf(`qa:${s.id}:${i}`)));
+const qaAll = () => SCENES.filter((s) => !s.open).flatMap((s) => s.turns.map((_, i) => qaOf(`qa:${s.id}:${i}`)));
 
 /* ───────── 한 문장 말하기 (대화·복습·레벨 확인 공용) ───────── */
 // done(ok, 말한 문장): 힌트 없이 했으면 ok = true
@@ -254,18 +292,25 @@ function practice(it, { label = 'You want to say', buildOnly = false, next = 'Ne
       <div class="btns"><button class="btn soft" id="pBuild">🧩 Build it</button><button class="btn soft" id="pShow">👀 Show me</button></div>`);
     on('#pMic', mic); on('#pBuild', build); on('#pShow', show);
   }
+  // 정답을 끝말까지 다 말했으면 더 기다리지 않는다. 짧은 답은 긴 답의 앞부분일 수 있어서 기다린다
+  const enough = (list) => { const end = jamo(it.ko).slice(-5); return list.some((h) => near(h, it.ko) >= 0.92 && jamo(h).endsWith(end)); };
   async function mic() {
     const b = $('#pMic', dock);
-    if (b.classList.contains('rec')) { if (rec) rec.stop(); return; }
+    if (b.classList.contains('rec')) { if (endRec) { b.textContent = 'One moment…'; endRec(); } return; }
     flush();
-    b.classList.add('rec'); b.textContent = 'Listening… tap when done';
+    const old = b.textContent;
+    b.classList.add('rec'); b.textContent = "✋ Tap when I'm done";
+    $('#pHear', dock)?.remove();
+    const say = document.createElement('div'); say.id = 'pHear'; say.className = 'note hear'; say.innerHTML = '🎤 Listening. Take your time, pauses are fine.';
+    (b.closest('.foot') || b).before(say); toEnd();
     let heard;
-    try { heard = await listen(); } catch (e) {
+    try { heard = await listen({ enough, onText: (t) => { say.innerHTML = `🎤 So far: ${ko(t)}`; toEnd(); } }); } catch (e) {
       if (!alive()) return;
       return ask(`<div class="note no">${e.message === 'not-allowed' ? 'The microphone is blocked. Allow it in your browser settings, or build the sentence instead.' : 'Voice recognition needs internet. You can build the sentence instead.'}</div>`);
     }
     if (!alive()) return;
-    if (!heard.length) return ask('<div class="note no">I couldn\'t hear anything. Try once more, a little louder.</div>');
+    if (!heard) { if (b.isConnected) { b.classList.remove('rec'); b.textContent = old; say.remove(); } return; }
+    if (!heard.length) return ask('<div class="note no">I couldn\'t hear anything. Tap the button and try once more.</div>');
     const best = heard.flatMap((h) => it.alts.map((a) => [near(h, a), h, a])).sort((a, b) => b[0] - a[0])[0];
     if (best[0] >= PASS) {
       const t = nearSlip(best[2], best[1]);
@@ -280,13 +325,14 @@ function practice(it, { label = 'You want to say', buildOnly = false, next = 'Ne
     on('#pMine', () => { pend = null; win(best[1], true); });
   }
   function show() {
-    clean = false; flush(); oops('show');
+    stopRec(); clean = false; flush(); oops('show');
     put(`${head}<div class="row">${ear(it.ko)}<div class="grow big">${ko(it.ko)}</div></div>
       <div class="note dim">Listen, then say it out loud without looking.</div>
       <div class="foot"><div class="btns">${SR && !S.quiet ? '<button class="btn hot" id="pMic">🎤 Say it</button>' : ''}<button class="btn soft" id="pSaid">I said it</button></div></div>`);
     speak(it.ko); on('#pMic', mic); on('#pSaid', () => win());
   }
   function build() {
+    stopRec();
     const words = it.ko.split(/\s+/);
     if (words.length < 3) return choose();
     const extra = shuffle(SCENES.flatMap((s) => s.turns.flatMap((t) => t[3][0].split(/\s+/)))).filter((w, i, a) => !words.includes(w) && a.indexOf(w) === i && w.length > 1).slice(0, 2);
@@ -366,7 +412,7 @@ function startScene(s) {
   let i = p ? p.i : 0, waiting = false; const res = p ? p.res.slice() : [], lines = p ? p.lines.slice() : [];
   onQuiet = () => { if (waiting) step(); };
   openTalk();
-  add(`<div class="setting"><div class="ico">${s.icon}</div><b>${esc(s.title)}</b><small>${esc(s.intro)}</small></div>`);
+  add(`<div class="setting"><div class="ico">${s.icon}</div><b>${esc(s.title)}</b><small>${esc(s.intro)}</small>${s.open ? '<div class="tagline">You start this one</div>' : ''}</div>`);
   const step = () => {
     waiting = true;
     const it = line(s, i, lvl);
@@ -382,13 +428,14 @@ function startScene(s) {
   };
   const meBub = (t) => add(`<div class="bub me"><div class="ko">${ko(t)}</div></div>`);
   const themBub = (t) => {
+    if (!t[0]) return; // 내가 먼저 말하는 차례
     add(`<div class="bub them"><div class="who">${esc(s.who)}</div><div class="ko">${ko(t[0])}</div><small class="hidden" data-en>${esc(t[1])}</small>
       <div class="mini"><button data-ear="${esc(t[0])}" data-voice="${s.voice}">🔊 Again</button><button data-show>See English</button></div></div>`);
     const b = $$('[data-show]', $('#log')).pop();
     b.onclick = () => { $('[data-en]', b.closest('.bub')).classList.remove('hidden'); b.remove(); };
   };
   const them = () => {
-    themBub(s.turns[i]); step(); later(s.turns[i][0], s.voice, 300);
+    themBub(s.turns[i]); step(); if (s.turns[i][0]) later(s.turns[i][0], s.voice, 300);
   };
   const finish = () => {
     S.done[s.id] = (S.done[s.id] || 0) + 1; S.part = null;
@@ -397,14 +444,15 @@ function startScene(s) {
     onQuiet = null; quietBtn();
     const two = S.runs.length === 2 && S.runs.every((r) => r[0] === lvl);
     const up = two && lvl < 3 && S.runs.every((r) => r[1] >= 0.75), down = two && lvl > 1 && S.runs.every((r) => r[1] <= 0.25);
+    if (s.end) { themBub(s.end); later(s.end[0], s.voice, 300); }
     add(patternCard(s));
     const d = $('#dock'); d.className = 'dock ok'; d.dataset.run = '';
-    d.innerHTML = `<div class="cue">You just had a conversation in Korean.</div>
+    d.innerHTML = `<div class="cue">${s.open ? 'You started a conversation in Korean.' : 'You just had a conversation in Korean.'}</div>
       <div class="note">${good === res.length ? 'Every line without help.' : good ? `${good} of ${res.length} lines without help. The others come back in Review.` : 'You said every line. They come back in Review, and they get easier each time.'}</div>
       ${up || down ? `<button class="btn soft" id="fLvl">${up ? `Ready for more? Switch to “${LV[lvl + 1]}”` : `Too much? Switch to “${LV[lvl - 1]}”`}</button>` : ''}
-      <button class="btn hot" id="fGo">Now say one line for real →</button>`;
+      <button class="btn" id="fGo">Done</button>`;
     if ($('#fLvl')) $('#fLvl').onclick = (e) => { S.lvl = lvl + (up ? 1 : -1); S.runs = []; save(); e.target.remove(); toast(`Your answers will now be: ${LV[S.lvl]}`); };
-    $('#fGo').onclick = () => { view = 'today'; closeTalk(); mission(s); };
+    $('#fGo').onclick = () => { view = 'today'; closeTalk(); };
     toEnd();
   };
   lines.forEach((t, k) => { themBub(s.turns[k]); meBub(t); }); bar(i / s.turns.length);
@@ -418,30 +466,24 @@ async function share(text) {
   try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('Copied. Paste it into your chat.'); } return true; }
   catch (e) { if (e.name !== 'AbortError') toast('Could not share. Please try again.'); return false; }
 }
-const cue = (s) => `오늘의 한국어 연습이에요 🙂\n\n저한테 이렇게 말 걸어 줘요:\n"${s.h}"\n\n제가 해 보려는 말:\n"${Y(s.m[0])}"\n\n틀려도 끝까지 들어 주고, 영어로 바꾸지 말아 줘요!`;
-function said() { S.said++; mark('said'); toast(`That's real Korean, line no. ${S.said}! 🎉`); closeSheet(); show('today'); }
-function mission(s) {
-  sheet(`<div class="tagline">Say it for real today</div><div class="row">${ear(Y(s.m[0]))}<div class="grow"><div class="big">${ko(Y(s.m[0]))}</div><small>${esc(s.m[1])}</small></div></div>
-    <p class="note">Send him the cue and he will start the conversation. All you have to do is answer.</p>
-    <button class="btn" id="mAsk">💌 Ask him to start</button><button class="btn hot" id="mSaid">🗣️ I said it!</button><button class="btn soft" data-x>Later</button>`);
-  $('#mAsk').onclick = () => share(cue(s)); $('#mSaid').onclick = said;
-}
+function said() { S.said++; mark('said'); toast(`That's real Korean, line no. ${S.said}! 🎉`); show(view); }
 
 /* ───────── 매일 보내는 말을 한국어로 ───────── */
-const txtOf = () => { const left = TXT.map((_, i) => i).filter((i) => !S.srs[`txt:${i}`]); const n = S.texts && S.texts.d === day() ? S.texts.i : left.length ? left[0] : Math.floor(Math.random() * TXT.length); if (!S.texts || S.texts.d !== day()) { S.texts = { d: day(), i: n }; save(); } return n; };
+// 오늘의 첫마디: 먼저 말을 거는 문장만, 묶음을 돌아가며 고른다 (대답하는 말은 목록에만 둔다)
+const OPEN = Array.from({ length: Math.max(...OPENERS.map((k) => TEXTS[k].length)) }, (_, n) => OPENERS.map((k) => TEXTS[k][n])).flat().filter(Boolean).map((t) => TXT.indexOf(t));
+const freshFirst = () => [...OPEN.filter((i) => !S.srs[`txt:${i}`]), ...shuffle(OPEN.filter((i) => S.srs[`txt:${i}`]))];
+function txtOf() {
+  if (!S.texts || S.texts.d !== day() || !OPEN.includes(S.texts.i)) { S.texts = { d: day(), i: freshFirst()[0] }; save(); }
+  return S.texts.i;
+}
 async function sendText(i) {
   const id = `txt:${i}`;
   if (!await share(Y(TXT[i][1]))) return;
   if (!S.srs[id]) { S.srs[id] = { b: 0, due: plus(1) }; save(); }
   mark('text');
 }
-const textRow = (t, i) => `<div class="row">${ear(Y(t[1]))}<div class="grow"><small>${esc(t[0])}</small><div class="mid">${ko(Y(t[1]))}</div>${t[2] ? `<small>${esc(t[2])}</small>` : ''}</div><button class="ear" data-send="${i}" aria-label="Send in Korean">💬</button></div>`;
+const textRow = (t, i, send = true) => `<div class="row">${ear(Y(t[1]))}<div class="grow"><small>${esc(t[0])}</small><div class="mid">${ko(Y(t[1]))}</div>${t[2] ? `<small>${esc(t[2])}</small>` : ''}</div>${send ? `<button class="ear" data-send="${i}" aria-label="Send in Korean">💬</button>` : ''}</div>`;
 const bindSend = (r) => $$('[data-send]', r).forEach((b) => (b.onclick = () => sendText(+b.dataset.send)));
-function allTexts() {
-  sheet(`<h2>Texts you send every day</h2><p class="dim">Tap 💬 to send one in Korean instead.</p>${Object.entries(TEXTS).map(([k, l]) => `<div class="card"><div class="tagline">${k}</div>${l.map((t) => textRow(t, TXT.indexOf(t))).join('')}</div>`).join('')}<button class="btn" data-x>Close</button>`);
-  bindSend($('#sheet'));
-}
-
 /* ───────── 짧은 문제 묶음 (작은 실수 · 질문에 답하기 · 약점 연습) ───────── */
 // one(x, done(맞힘)): 문제 하나를 log와 dock에 그린다
 function drill(list, one, { title = 'Done', speak: talk = false } = {}) {
@@ -522,7 +564,7 @@ function startCoach() {
     if (id.startsWith('fix:')) return fixQ(+id.slice(4), done, i, list.length);
     if (id.startsWith('qa:')) return qaQ(qaOf(id), done, i, list.length);
     const it = item(id), m = S.miss[id];
-    $('#log').innerHTML = head('🎯', `${i + 1} of ${list.length}`, `${it.ask ? `<small>Someone asks you:</small><div class="big">${ko(it.ask)}</div>` : ''}${m.got[0] ? `<small class="got">Last time: ${ko(m.got[0])}</small>` : `<small class="got">Missed ${m.n} ${m.n === 1 ? 'time' : 'times'}</small>`}`);
+    $('#log').innerHTML = head('🎯', `${i + 1} of ${list.length}`, `${it.ask ? `<small>Someone asks you:</small><div class="big">${ko(it.ask)}</div>` : it.sit ? `<small>${esc(it.sit)}</small>` : ''}${m.got[0] ? `<small class="got">Last time: ${ko(m.got[0])}</small>` : `<small class="got">Missed ${m.n} ${m.n === 1 ? 'time' : 'times'}</small>`}`);
     practice(it, { label: it.ask ? 'Answer' : 'Say it' }, (ok) => { grade(id, ok); done(ok); });
   }, { title: 'Tutor session done', speak: true });
 }
@@ -559,6 +601,7 @@ function speakEn(text) {
 let stopListening = null;
 function startListen() {
   const t = todayScene(), list = [t, ...shuffle(SCENES.filter((s) => s !== t && S.done[s.id]))].flatMap((s) => s.turns.map((_, i) => qaOf(`qa:${s.id}:${i}`)));
+  const ask = (x) => (x.q ? speak(x.q, x.s.voice) : null); // 내가 먼저 말하는 차례에는 상대 말이 없다
   let i = 0, on = false, run = 0, lock = null, heard = 0; onQuiet = null; openTalk();
   const nap = (ms) => new Promise((r) => setTimeout(r, ms));
   const awake = (want) => {
@@ -567,13 +610,13 @@ function startListen() {
   };
   const draw = () => {
     const x = list[i]; bar((i + 1) / list.length);
-    $('#log').innerHTML = head(x.s.icon, esc(x.s.title), `<small>${i + 1} of ${list.length}</small>`) + `<div class="bub them"><div class="who">${esc(x.s.who)}</div><div class="ko">${ko(x.q)}</div><small>${esc(x.qen)}</small></div><div class="bub me"><div class="ko">${ko(x.it.ko)}</div><small>${esc(x.it.en)}</small></div>`;
+    $('#log').innerHTML = head(x.s.icon, esc(x.s.title), `<small>${i + 1} of ${list.length}</small>`) + (x.q ? `<div class="bub them"><div class="who">${esc(x.s.who)}</div><div class="ko">${ko(x.q)}</div><small>${esc(x.qen)}</small></div>` : '') + `<div class="bub me"><div class="ko">${ko(x.it.ko)}</div><small>${esc(x.it.en)}</small></div>`;
     $('#lPlay').textContent = on ? '⏸ Pause' : '▶️ Play';
   };
   const loop = async (r) => {
     while (r === run) {
       const x = list[i]; draw();
-      for (const f of [() => nap(300), () => speak(x.q, x.s.voice), () => nap(500), () => speak(x.it.ko), () => nap(500), () => speakEn(`${x.qen} ${x.it.en}`), () => nap(500), () => speak(x.q, x.s.voice), () => nap(500), () => speak(x.it.ko), () => nap(1500)]) { await f(); if (r !== run) return; }
+      for (const f of [() => nap(300), () => ask(x), () => nap(x.q ? 500 : 0), () => speak(x.it.ko), () => nap(500), () => speakEn(`${x.qen} ${x.it.en}`.trim()), () => nap(500), () => ask(x), () => nap(x.q ? 500 : 0), () => speak(x.it.ko), () => nap(1500)]) { await f(); if (r !== run) return; }
       if (++heard === 4) mark('listen');
       i = (i + 1) % list.length;
     }
@@ -589,19 +632,19 @@ function startListen() {
 }
 
 /* ───────── 복습 ───────── */
-function startReview(ids) {
+function startReview(ids, title = 'Review done') {
   const list = ids.slice(0, 8); let i = 0, good = 0, waiting = false;
   onQuiet = () => { if (waiting) step(); };
   openTalk();
   const step = () => {
     if (i >= list.length) {
       onQuiet = null; quietBtn(); mark('review'); const d = $('#dock'); d.className = 'dock ok'; d.dataset.run = '';
-      d.innerHTML = `<div class="cue">Review done</div><div class="note">${good} of ${list.length} from memory.</div><button class="btn" id="rEnd">Close</button>`; $('#rEnd').onclick = closeTalk; return;
+      d.innerHTML = `<div class="cue">${title}</div><div class="note">${good} of ${list.length} from memory.</div><button class="btn" id="rEnd">Close</button>`; $('#rEnd').onclick = closeTalk; return;
     }
     waiting = true;
     const it = item(list[i]);
-    $('#log').innerHTML = `<div class="setting"><div class="ico">🔁</div><b>${i + 1} of ${list.length}</b>${it.ask ? `<small>Someone asks you:</small><div class="big">${ko(it.ask)}</div>` : `<small>${it.text ? 'One of your everyday texts' : 'One of your own lines'}</small>`}${S.miss[it.id] && S.miss[it.id].got[0] && S.miss[it.id].ok < 2 ? `<small class="got">Last time: ${ko(S.miss[it.id].got[0])}</small>` : ''}</div>`;
-    practice(it, { label: 'Answer' }, (ok) => { waiting = false; if (ok) good++; grade(it.id, ok); i++; bar(i / list.length); step(); });
+    $('#log').innerHTML = `<div class="setting"><div class="ico">🔁</div><b>${i + 1} of ${list.length}</b>${it.ask ? `<small>Someone asks you:</small><div class="big">${ko(it.ask)}</div>` : it.sit ? `<small>You talk first</small><div>${esc(it.sit)}</div>` : `<small>${it.text ? 'You talk first' : 'One of your own lines'}</small>`}${S.miss[it.id] && S.miss[it.id].got[0] && S.miss[it.id].ok < 2 ? `<small class="got">Last time: ${ko(S.miss[it.id].got[0])}</small>` : ''}</div>`;
+    practice(it, { label: it.ask ? 'Answer' : 'You want to say' }, (ok) => { waiting = false; if (ok) good++; grade(it.id, ok); i++; bar(i / list.length); step(); });
   };
   step();
 }
@@ -625,7 +668,7 @@ function placement() {
   step();
 }
 function welcome() {
-  $('#main').innerHTML = `<div class="col narrow"><div class="card hero"><div class="ico">👋</div><h2>You already understand more Korean than you speak.</h2><p>So this app skips the basics. You'll have one short conversation a day, then say one line of it to a real person.</p>
+  $('#main').innerHTML = `<div class="col narrow"><div class="card hero"><div class="ico">👋</div><h2>You already understand more Korean than you speak.</h2><p>So this app skips the basics. You'll have one short conversation a day, all on your own. Often you're the one who starts it.</p>
     <button class="btn" id="wGo">Find my level (2 minutes)</button></div><button class="btn soft" id="wSkip">Skip and start in the middle</button></div>`;
   $('#wGo').onclick = placement; $('#wSkip').onclick = () => { S.lvl = 2; save(); show('today'); };
 }
@@ -633,31 +676,34 @@ function welcome() {
 /* ───────── 탭 ───────── */
 let view = 'today';
 function todayScene() {
-  if (!S.today || S.today.d !== day()) {
+  const t = S.today, old = t && !t.v && !(S.part && S.part.d === day()) && (S.done[t.id] || 0) <= t.n; // 예전 방식으로 고른 대화는 아직 안 했으면 다시 고른다
+  if (!t || t.d !== day() || old) {
     const least = Math.min(...SCENES.map((s) => S.done[s.id] || 0));
-    S.today = { d: day(), id: SCENES.find((s) => (S.done[s.id] || 0) === least).id, n: S.done[SCENES.find((s) => (S.done[s.id] || 0) === least).id] || 0 }; save();
+    const pool = SCENES.filter((s) => (S.done[s.id] || 0) === least), s = pool.find((x) => x.open) || pool[0]; // 먼저 말 거는 대화부터
+    S.today = { d: day(), v: 2, id: s.id, n: S.done[s.id] || 0 }; save();
   }
   return SCENES.find((s) => s.id === S.today.id);
 }
 const V = {
   today() {
     if (!S.lvl) return welcome();
-    const s = todayScene(), did = (S.done[s.id] || 0) > S.today.n, t = S.days[day()] || {}, n = due().length, w = todo().length, half = halfway(s), now = new Date(), mon = (now.getDay() + 6) % 7;
-    const week = [0, 1, 2, 3, 4, 5, 6].map((k) => { const d = plus(k - mon), x = S.days[d]; return `<div class="${x ? (x.said ? 'said' : 'did') : ''} ${k === mon ? 'now' : ''}"><i>${x ? (x.said ? '🗣' : '✓') : ''}</i>${'MTWTFSS'[k]}</div>`; }).join('');
-    $('#main').innerHTML = `<div class="cols"><div class="col"><div class="card"><div class="week">${week}</div><small>${S.said ? `You've said <b>${S.said}</b> ${S.said === 1 ? 'line' : 'lines'} to real people so far.` : 'A dot fills when you practice. It turns orange when you speak to a real person.'}</small></div>
-      <div class="card hero"><div class="row"><div class="ico">${s.icon}</div><div class="grow"><small>${did ? 'Done for today ✓' : "Today's conversation · 3–5 min"}</small><h2>${esc(s.title)}</h2></div></div><p>${esc(s.intro)}</p><button class="btn" id="go">${half ? `Keep going (${half.i} of ${s.turns.length} done)` : did ? 'Do it again' : 'Start talking'}</button></div>
+    const s = todayScene(), did = (S.done[s.id] || 0) > S.today.n, t = S.days[day()] || {}, n = due().length, w = todo().length, half = halfway(s), x = txtOf(), now = new Date(), mon = (now.getDay() + 6) % 7;
+    const week = [0, 1, 2, 3, 4, 5, 6].map((k) => { const d = S.days[plus(k - mon)]; return `<div class="${d ? (d.said ? 'said' : 'did') : ''} ${k === mon ? 'now' : ''}"><i>${d ? (d.said ? '🗣' : '✓') : ''}</i>${'MTWTFSS'[k]}</div>`; }).join('');
+    $('#main').innerHTML = `<div class="cols"><div class="col"><div class="card"><div class="week">${week}</div><small>${S.said ? `You've said <b>${S.said}</b> ${S.said === 1 ? 'line' : 'lines'} in real life so far.` : 'A dot fills when you practice. It turns orange when you use a line in real life.'}</small></div>
+      <div class="card hero"><div class="row"><div class="ico">${s.icon}</div><div class="grow"><small>${did ? 'Done for today ✓' : `${s.open ? 'You start this one' : "Today's conversation"} · 3–5 min`}</small><h2>${esc(s.title)}</h2></div></div><p>${esc(s.intro)}</p><button class="btn" id="go">${half ? `Keep going (${half.i} of ${s.turns.length} done)` : did ? 'Do it again' : 'Start talking'}</button></div>
       ${n ? `<button class="scene" id="rev"><span class="ico">🔁</span><span class="grow"><b>Quick review</b><small>${n} ${n === 1 ? 'line is' : 'lines are'} ready to come back</small></span></button>` : ''}
       ${w ? `<button class="scene" id="coach"><span class="ico">🎯</span><span class="grow"><b>Your tricky lines</b><small>${w} ${w === 1 ? 'line' : 'lines'} to try again. 2 minutes.</small></span><span class="tally">${w}</span></button>` : ''}</div><div class="col">
-      <div class="card"><div class="tagline">${t.said ? 'You spoke Korean today 🎉' : 'Say it for real today'}</div><div class="row">${ear(Y(s.m[0]))}<div class="grow"><div class="big">${ko(Y(s.m[0]))}</div><small>${esc(s.m[1])}</small></div></div>
-        <div class="btns"><button class="btn soft" id="ask">💌 Ask him</button><button class="btn hot" id="said">🗣️ I said it!</button></div></div>
-      <div class="card"><div class="tagline">Text this one in Korean today</div>${textRow(TXT[txtOf()], txtOf())}<button class="btn soft" id="allT">See all your everyday texts</button></div></div></div>`;
-    $('#go').onclick = () => startScene(s); $('#ask').onclick = () => share(cue(s)); $('#said').onclick = said;
-    bindSend($('#main')); $('#allT').onclick = allTexts;
+      <div class="card"><div class="tagline">${t.said ? 'You used Korean today 🎉' : 'Start a conversation with this'}</div>${textRow(TXT[x], x, false)}
+        <div class="btns"><button class="btn" id="tryT">🎤 Practice it</button><button class="btn soft" data-send="${x}">💬 Text it</button></div><button class="btn soft" id="said">I used it in real life</button></div>
+      <button class="scene" id="allT"><span class="ico">💡</span><span class="grow"><b>More conversation starters</b><small>For home, friends, work and shops</small></span></button></div></div>`;
+    $('#go').onclick = () => startScene(s); $('#said').onclick = said;
+    bindSend($('#main')); $('#allT').onclick = () => { show('us'); $('#main').scrollTop = 0; }; $('#tryT').onclick = () => startReview([`txt:${x}`], 'Ready to use');
     if (n) $('#rev').onclick = () => startReview(due());
     if (w) $('#coach').onclick = startCoach;
   },
   scenes() {
-    $('#main').innerHTML = `<h2>Pick a conversation</h2>` + Object.entries(TOPICS).map(([k, t]) => `<h3 class="sec">${t.icon} ${t.name}</h3><div class="grid">${SCENES.filter((s) => s.topic === k).map((s) => `<button class="scene" data-s="${s.id}"><span class="ico">${s.icon}</span><span class="grow"><b>${esc(s.title)}</b><small>${ko(s.p[0])}</small></span>${S.done[s.id] ? `<span class="tick">✓ ${S.done[s.id]}</span>` : ''}</button>`).join('')}</div>`).join('');
+    const list = (title, l) => `<h3 class="sec">${title}</h3><div class="grid">${l.map((s) => `<button class="scene" data-s="${s.id}"><span class="ico">${s.icon}</span><span class="grow"><b>${esc(s.title)}</b><small>${ko(s.p[0])}</small></span>${S.done[s.id] ? `<span class="tick">✓ ${S.done[s.id]}</span>` : ''}</button>`).join('')}</div>`;
+    $('#main').innerHTML = `<h2>Pick a conversation</h2>` + list('🙋 You start it', SCENES.filter((s) => s.open)) + Object.entries(TOPICS).map(([k, t]) => list(`${t.icon} ${t.name}`, SCENES.filter((s) => s.topic === k && !s.open))).join('');
     $$('[data-s]').forEach((b) => (b.onclick = () => startScene(SCENES.find((s) => s.id === b.dataset.s))));
   },
   review() {
@@ -672,17 +718,24 @@ const V = {
     if (all.length) $('#rGo').onclick = () => startReview(d.length ? d : shuffle(all));
   },
   us() {
-    $('#main').innerHTML = `<div class="cols"><div class="col"><div class="card hero"><div class="row"><div class="ico">⏱️</div><div class="grow"><h2>5 minutes, Korean only</h2></div></div><p>You two, one question, no English. Every slip into English costs a point.</p><button class="btn" id="uGo">Start the timer</button></div></div><div class="col">
-      <div class="card"><h2>Things I couldn't say</h2><p class="dim">Write it in English when it happens. Ask him for the Korean, and it joins your review.</p>
+    const cats = [...OPENERS, ...Object.keys(TEXTS).filter((k) => !OPENERS.includes(k))];
+    const group = (k) => `<details class="card" data-c="${k}"><summary>${k} <span class="dim">· ${TEXTS[k].length}</span></summary><div class="more"><button class="btn soft" data-go>🎤 Practice these</button>${TEXTS[k].map((t) => textRow(t, TXT.indexOf(t))).join('')}</div></details>`;
+    $('#main').innerHTML = `<div class="cols"><div class="col"><div class="card hero"><div class="row"><div class="ico">💡</div><div class="grow"><h2>Say it first</h2></div></div><p>You see the English, you start the conversation in Korean. No partner needed.</p><button class="btn" id="oGo">Practice 6 starters</button></div>
+      <div class="card"><h2>Things I couldn't say</h2><p class="dim">Write it in English when it happens. Look it up, paste the Korean, and it joins your own review.</p>
         <label class="field">What did you want to say?<input id="nEn" maxlength="120" placeholder="I've had enough of this weather"></label><button class="btn" id="nAdd">Add</button></div>
       ${S.mine.slice().reverse().map((m) => `<div class="card" data-m="${m.id}"><div class="row between"><b class="grow">${esc(m.en)}</b><button class="ear" data-del aria-label="Delete">🗑️</button></div><label class="field">In Korean<input lang="ko" data-ko maxlength="120" value="${esc(m.ko || '')}" placeholder="한국어로"></label>
-        <div class="btns">${m.ko ? `<button class="btn soft" data-ear="${esc(m.ko)}">🔊 Listen</button>` : '<button class="btn soft" data-ask>💌 Ask him</button>'}<button class="btn soft" data-save>Save</button></div></div>`).join('')}</div></div>`;
+        <div class="btns">${m.ko ? `<button class="btn soft" data-ear="${esc(m.ko)}">🔊 Listen</button>` : '<button class="btn soft" data-look>🔍 Look it up</button>'}<button class="btn soft" data-save>Save</button></div></div>`).join('')}</div><div class="col">
+      ${cats.map((k, n) => (n === OPENERS.length ? '<h3 class="sec">Everyday lines and replies</h3>' : '') + group(k)).join('')}
+      <details class="card"><summary>Practicing with someone? (optional)</summary><div class="more"><p class="note">Five minutes, one question, Korean only.</p><button class="btn soft" id="uGo">⏱️ Start the timer</button></div></details></div></div>`;
+    bindSend($('#main'));
+    $('#oGo').onclick = () => startReview(freshFirst().slice(0, 6).map((i) => `txt:${i}`), 'Starters done');
+    $$('[data-c]').forEach((c) => ($('[data-go]', c).onclick = () => startReview(TEXTS[c.dataset.c].map((t) => `txt:${TXT.indexOf(t)}`), 'Starters done')));
     $('#uGo').onclick = game;
     $('#nAdd').onclick = () => { const en = $('#nEn').value.trim(); if (!en) return toast('Write something in English first'); S.mine.push({ id: `mine:${Date.now()}`, en, ko: '' }); save(); V.us(); };
     $$('[data-m]').forEach((c) => {
       const m = S.mine.find((x) => x.id === c.dataset.m);
       $('[data-del]', c).onclick = () => { if (!confirm('Delete this line?')) return; S.mine = S.mine.filter((x) => x !== m); delete S.srs[m.id]; save(); V.us(); };
-      if ($('[data-ask]', c)) $('[data-ask]', c).onclick = () => share(`이거 한국어로 어떻게 말해요?\n\n"${m.en}"\n\n제가 평소에 쓸 수 있게 짧고 자연스럽게 알려 줘요 🙂`);
+      if ($('[data-look]', c)) $('[data-look]', c).onclick = () => window.open(`https://translate.google.com/?sl=en&tl=ko&op=translate&text=${encodeURIComponent(m.en)}`, '_blank', 'noopener');
       $('[data-save]', c).onclick = () => { m.ko = $('[data-ko]', c).value.trim(); if (m.ko) { S.srs[m.id] = S.srs[m.id] || { b: 0, due: day() }; toast('Saved. It will come back in Review.'); } else delete S.srs[m.id]; save(); V.us(); };
     });
   },
